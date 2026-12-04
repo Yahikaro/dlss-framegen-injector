@@ -26,6 +26,26 @@ jobs:
         with:
           name: FGInjector
           path: dist/FGInjector.exe
+      - name: Check if this version is already released
+        id: ver
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(python -c "import fg_injector; print(fg_injector.__version__)")
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      # Bumping __version__ in fg_injector/__init__.py and pushing to main publishes a release
+      - name: Publish release for new version
+        if: steps.ver.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: FG Injector ${{ steps.ver.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: dist/FGInjector.exe
       - name: Publish release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

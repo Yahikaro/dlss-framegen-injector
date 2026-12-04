@@ -36,7 +36,7 @@ python -m fg_injector          # запустить окно
 pyinstaller --onefile --windowed --name FGInjector run.py
 ```
 
-Сборка `.exe` идёт автоматически в GitHub Actions на каждый push. Тег `v*` публикует релиз.
+Сборка `.exe` идёт в GitHub Actions на каждый push. Если поднять `__version__` в `fg_injector/__init__.py` и запушить в main, релиз с exe создастся сам.
 
 ## Лицензии
 
