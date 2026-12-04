@@ -12,7 +12,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, detect, ini, installer, release
+from . import __version__, detect, ini, installer, library, release
 
 HELP = (
     "В игре: Insert — меню OptiScaler, End — включить/выключить FG, "
@@ -37,38 +37,77 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"FG Injector {__version__} — Frame Generation для RTX 20/30")
-        self.geometry("760x620")
-        self.minsize(640, 520)
+        self.geometry("1180x700")
+        self.minsize(980, 560)
         self.q: queue.Queue = queue.Queue()
         self.scan: detect.GameScan | None = None
         self.busy = False
+        self.cfg = library.load_config()
+        self.games: dict[str, library.Game] = {}
+        self.scans: dict[str, detect.GameScan] = {}
+        self.list_gen = 0
 
         self.game_var = tk.StringVar()
         self.target_var = tk.StringVar()
         self.proxy_var = tk.StringVar(value=detect.PROXY_NAMES[0])
         self.mode_var = tk.StringVar(value="dlssg")
+        self.only_compat = tk.BooleanVar(value=False)
 
         pad = {"padx": 8, "pady": 4}
         top = ttk.Frame(self)
         top.pack(fill="x", **pad)
-        ttk.Label(top, text=f"Видеокарта: {gpu_name()}").pack(anchor="w")
+        ttk.Label(top, text=f"Видеокарта: {gpu_name()}").pack(side="left")
+        self.status = ttk.Label(top, text="", foreground="#666")
+        self.status.pack(side="right")
 
-        row = ttk.Frame(self)
+        panes = ttk.PanedWindow(self, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+
+        # ---- left: game list
+        left = ttk.Frame(panes)
+        panes.add(left, weight=3)
+        bar = ttk.Frame(left)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="Обновить", command=self.refresh_games).pack(side="left")
+        ttk.Button(bar, text="Добавить игру…", command=self.add_game).pack(side="left", padx=4)
+        ttk.Button(bar, text="Добавить папку с играми…", command=self.add_folder).pack(side="left")
+        bar2 = ttk.Frame(left)
+        bar2.pack(fill="x", padx=8)
+        ttk.Checkbutton(bar2, text="Показывать только совместимые", variable=self.only_compat,
+                        command=self.redraw_list).pack(side="left")
+        cols = ("name", "source", "compat", "mod")
+        self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        for c, title, w in (("name", "Игра", 210), ("source", "Где", 90),
+                            ("compat", "Совместимость", 150), ("mod", "Мод", 90)):
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=w, stretch=(c == "name"))
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=4)
+        sb.pack(side="left", fill="y", pady=4)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+
+        # ---- right: selected game
+        right = ttk.Frame(panes)
+        panes.add(right, weight=4)
+        parent = right
+
+        row = ttk.Frame(parent)
         row.pack(fill="x", **pad)
         ttk.Label(row, text="Папка игры:").pack(side="left")
         ttk.Entry(row, textvariable=self.game_var).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(row, text="Выбрать…", command=self.pick_game).pack(side="left")
 
-        row = ttk.Frame(self)
+        row = ttk.Frame(parent)
         row.pack(fill="x", **pad)
         ttk.Label(row, text="Куда ставить:").pack(side="left")
         ttk.Entry(row, textvariable=self.target_var).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(row, text="Изменить…", command=self.pick_target).pack(side="left")
 
-        self.info = tk.Text(self, height=8, wrap="word", state="disabled")
+        self.info = tk.Text(parent, height=7, wrap="word", state="disabled")
         self.info.pack(fill="x", **pad)
 
-        opts = ttk.LabelFrame(self, text="Режим")
+        opts = ttk.LabelFrame(parent, text="Режим")
         opts.pack(fill="x", **pad)
         for key, label in ini.MODE_LABELS.items():
             ttk.Radiobutton(opts, text=label, value=key, variable=self.mode_var).pack(anchor="w", padx=6)
@@ -77,10 +116,10 @@ class App(tk.Tk):
         ttk.Label(row, text="Имя DLL OptiScaler:").pack(side="left")
         ttk.Combobox(row, textvariable=self.proxy_var, values=detect.PROXY_NAMES,
                      state="readonly", width=14).pack(side="left", padx=4)
-        ttk.Label(row, text="(dxgi.dll обычно работает; если игра падает — попробуй winmm/version)",
+        ttk.Label(row, text="если игра падает — попробуй winmm/version",
                   foreground="#666").pack(side="left")
 
-        row = ttk.Frame(self)
+        row = ttk.Frame(parent)
         row.pack(fill="x", **pad)
         self.btn_install = ttk.Button(row, text="Установить", command=self.do_install)
         self.btn_install.pack(side="left")
@@ -90,13 +129,15 @@ class App(tk.Tk):
         ttk.Button(row, text="OptiScaler на GitHub",
                    command=lambda: webbrowser.open(f"https://github.com/{release.REPO}")).pack(side="right")
 
-        self.progress = ttk.Progressbar(self, mode="determinate")
+        self.progress = ttk.Progressbar(parent, mode="determinate")
         self.progress.pack(fill="x", **pad)
-        ttk.Label(self, text=HELP, foreground="#444", justify="left").pack(anchor="w", **pad)
-        self.log_box = tk.Text(self, height=10, wrap="word", state="disabled")
+        ttk.Label(parent, text=HELP, foreground="#444", justify="left", wraplength=560).pack(anchor="w", **pad)
+        self.log_box = tk.Text(parent, height=8, wrap="word", state="disabled")
         self.log_box.pack(fill="both", expand=True, **pad)
 
         self.after(100, self.poll)
+        self.after(50, lambda: panes.sashpos(0, 580))
+        self.refresh_games()
 
     # ---- helpers -------------------------------------------------------
     def log(self, msg: str):
@@ -114,6 +155,23 @@ class App(tk.Tk):
                 elif kind == "progress":
                     done, total = val
                     self.progress.configure(maximum=max(total, 1), value=done)
+                elif kind == "games":
+                    gen, games = val
+                    if gen == self.list_gen:
+                        self.games = {g.key: g for g in games}
+                        self.scans = {}
+                        self.redraw_list()
+                        self.status.configure(text=f"Найдено игр: {len(games)}, проверяю совместимость…")
+                elif kind == "gamescan":
+                    gen, key, sc = val
+                    if gen == self.list_gen:
+                        self.scans[key] = sc
+                        self.update_row(key)
+                elif kind == "games_done":
+                    if val == self.list_gen:
+                        ok = sum(1 for sc in self.scans.values() if sc.has_upscaler or sc.has_dlss_fg)
+                        self.status.configure(text=f"Игр: {len(self.games)}, совместимых: {ok}")
+                        self.redraw_list()
                 elif kind == "done":
                     self.busy = False
                     self.rescan()
@@ -130,6 +188,83 @@ class App(tk.Tk):
         self.info.delete("1.0", "end")
         self.info.insert("end", text)
         self.info.configure(state="disabled")
+
+
+    # ---- game list -----------------------------------------------------
+    def refresh_games(self):
+        self.list_gen += 1
+        gen = self.list_gen
+        self.status.configure(text="Ищу игры…")
+        extra_f, extra_g = list(self.cfg.get("extra_folders", [])), list(self.cfg.get("extra_games", []))
+
+        def work():
+            games = library.find_all(extra_f, extra_g)
+            self.q.put(("games", (gen, games)))
+            for g in games:
+                if gen != self.list_gen:
+                    return
+                try:
+                    sc = detect.scan(g.path)
+                except Exception:
+                    continue
+                self.q.put(("gamescan", (gen, g.key, sc)))
+            self.q.put(("games_done", gen))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def row_values(self, key: str):
+        g, sc = self.games[key], self.scans.get(key)
+        compat = sc.compat if sc else "проверяю…"
+        mod = "установлен" if sc and sc.installed_by_us else ("OptiScaler вручную" if sc and sc.optiscaler_present else "")
+        return (g.name, g.source, compat, mod)
+
+    def visible(self, key: str) -> bool:
+        if not self.only_compat.get():
+            return True
+        sc = self.scans.get(key)
+        return sc is None or sc.has_upscaler or sc.has_dlss_fg
+
+    def redraw_list(self):
+        sel = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        def order(k):
+            sc = self.scans.get(k)
+            rank = 0 if sc and sc.has_dlss_fg else 1 if sc and sc.has_upscaler else 2
+            return (rank, self.games[k].name.lower())
+        for key in sorted(self.games, key=order):
+            if self.visible(key):
+                self.tree.insert("", "end", iid=key, values=self.row_values(key))
+        if sel and self.tree.exists(sel[0]):
+            self.tree.selection_set(sel[0])
+
+    def update_row(self, key: str):
+        if self.tree.exists(key):
+            if self.visible(key):
+                self.tree.item(key, values=self.row_values(key))
+            else:
+                self.tree.delete(key)
+
+    def on_select(self, _event=None):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.games:
+            return
+        self.game_var.set(str(self.games[sel[0]].path))
+        self.target_var.set("")
+        self.rescan(auto=True)
+
+    def add_game(self):
+        d = filedialog.askdirectory(title="Папка игры")
+        if d and d not in self.cfg.setdefault("extra_games", []):
+            self.cfg["extra_games"].append(d)
+            library.save_config(self.cfg)
+            self.refresh_games()
+
+    def add_folder(self):
+        d = filedialog.askdirectory(title="Папка, в которой лежат игры (каждая в своей подпапке)")
+        if d and d not in self.cfg.setdefault("extra_folders", []):
+            self.cfg["extra_folders"].append(d)
+            library.save_config(self.cfg)
+            self.refresh_games()
 
     # ---- actions -------------------------------------------------------
     def pick_game(self):
@@ -157,7 +292,11 @@ class App(tk.Tk):
             return
         self.scan = s
         self.target_var.set(str(s.target_dir))
-        lines = [f"Движок: {s.engine}",
+        key = os.path.normcase(str(Path(game)))
+        if key in self.games:
+            self.scans[key] = s
+            self.update_row(key)
+        lines = [f"Движок: {s.engine}    Графика: {'/'.join(s.apis) or 'не определена'}",
                  f"EXE в папке установки: {', '.join(s.exes) or 'не найдено (проверь путь!)'}"]
         if s.tech:
             lines.append("Найдено: " + ", ".join(detect.TECH_FILES[k] for k in s.tech))
@@ -167,6 +306,8 @@ class App(tk.Tk):
             lines.append("✔ Игра поддерживает DLSS Frame Generation — лучший случай.")
         elif s.has_upscaler:
             lines.append("Игра без родного DLSS FG — будет OptiFG поверх апскейлера.")
+        if s.apis and "DX12" not in s.apis:
+            lines.append("⚠ Игра не на DX12: Frame Generation OptiScaler работает в основном на DX12.")
         if s.installed_by_us:
             m = installer.read_manifest(s.target_dir)
             lines.append(f"Уже установлено: OptiScaler {m.get('optiscaler_version')} как {m.get('proxy_name')}.")

@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import pe
+
 # Library file -> human readable label
 TECH_FILES = {
     "nvngx_dlss.dll": "DLSS (апскейлер)",
@@ -48,6 +50,32 @@ class GameScan:
     existing_proxies: list[str] = field(default_factory=list)
     optiscaler_present: bool = False
     installed_by_us: bool = False
+    apis: list[str] = field(default_factory=list)  # DX12 / DX11 / Vulkan ...
+
+    @property
+    def compat(self) -> str:
+        """Short verdict for the game list."""
+        if self.has_dlss_fg:
+            verdict = "✔ DLSS FG"
+        elif self.has_upscaler:
+            names = {"nvngx_dlss.dll": "DLSS", "sl.dlss.dll": "DLSS", "libxess.dll": "XeSS"}
+            found = sorted({names.get(f, "FSR") for f in self.tech if f in UPSCALER_FILES})
+            verdict = "~ " + "/".join(found)
+        else:
+            verdict = "✖ нет апскейлера"
+        if self.apis and "DX12" not in self.apis:
+            verdict += " (" + "/".join(self.apis) + ", не DX12)"
+        return verdict
+
+    @property
+    def main_exe(self) -> str | None:
+        if not self.exes:
+            return None
+        ship = [e for e in self.exes if _is_shipping_exe(e)]
+        if ship:
+            return ship[0]
+        sizes = {e: (self.target_dir / e).stat().st_size for e in self.exes}
+        return max(sizes, key=sizes.get)
 
     @property
     def has_dlss_fg(self) -> bool:
@@ -125,8 +153,13 @@ def scan(root: str | Path, target_dir: str | Path | None = None) -> GameScan:
 
     if target.is_dir():
         names = {f.name.lower(): f for f in target.iterdir() if f.is_file()}
-        s.exes = sorted(n for n in names if n.endswith(".exe"))
+        s.exes = sorted((f.name for f in names.values() if f.name.lower().endswith(".exe")), key=str.lower)
         s.existing_proxies = [n for n in PROXY_NAMES if n in names]
         s.optiscaler_present = "optiscaler.ini" in names
         s.installed_by_us = (target / "_fg_injector_backup" / "manifest.json").exists()
+        main = s.main_exe
+        if main:
+            s.apis = pe.graphics_apis(target / main)
+        if (target / "D3D12" / "D3D12Core.dll").exists() and "DX12" not in s.apis:
+            s.apis.insert(0, "DX12")
     return s

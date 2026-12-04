@@ -32,7 +32,8 @@ def test_detect_unreal_with_dlssg(tmp_path):
     assert s.engine == "unreal"
     assert s.has_dlss_fg and s.has_upscaler
     assert s.recommended_mode() == "dlssg"
-    assert s.exes == ["subnautica2-win64-shipping.exe"]
+    assert s.exes == ["Subnautica2-Win64-Shipping.exe"]
+    assert s.compat == "✔ DLSS FG"
 
 
 def test_detect_plain_game_and_proxy_conflict(tmp_path):
