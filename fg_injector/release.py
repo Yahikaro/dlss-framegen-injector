@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -92,7 +94,120 @@ def _safe_target(base: Path, name: str) -> Path:
     return target
 
 
-def extract(archive: Path, out_dir: Path) -> Path:
+SEVENZR_URL = "https://www.7-zip.org/a/7zr.exe"  # official standalone 7-Zip console (.7z only)
+
+
+def _run(cmd: list[str]) -> None:
+    flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or f"код {r.returncode}").strip()[-400:])
+
+
+def seven_zip_tools() -> list[tuple[str, list[str]]]:
+    """External extractors that understand .7z with BCJ2 (py7zr does not).
+
+    Returns (label, argv prefix); the archive and output dir are appended.
+    """
+    tools: list[tuple[str, list[str]]] = []
+    seen = set()
+
+    def add(label, exe, kind):
+        if exe and os.path.isfile(exe) and os.path.normcase(exe) not in seen:
+            seen.add(os.path.normcase(exe))
+            tools.append((label, [exe, kind]))
+
+    for name in ("7z", "7zz", "7za", "7zr"):
+        add(f"{name} (PATH)", shutil.which(name), "7z")
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        base = os.environ.get(env)
+        if base:
+            add("7-Zip", os.path.join(base, "7-Zip", "7z.exe"), "7z")
+    cached = cache_dir().parent / "7zr.exe"
+    add("7zr.exe (скачан ранее)", str(cached), "7z")
+    # libarchive's tar: on Windows 11 System32\tar.exe reads 7z archives
+    add("bsdtar", shutil.which("bsdtar"), "tar")
+    if sys.platform == "win32":
+        add("Windows tar", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tar.exe"), "tar")
+    return tools
+
+
+def _extract_with(tool: list[str], archive: Path, out_dir: Path) -> None:
+    exe, kind = tool
+    if kind == "7z":
+        _run([exe, "x", "-y", "-bd", f"-o{out_dir}", str(archive)])
+    else:
+        _run([exe, "-xf", str(archive), "-C", str(out_dir)])
+
+
+def download_7zr(log=None) -> Path:
+    dest = cache_dir().parent / "7zr.exe"
+    if log:
+        log("Скачиваю 7zr.exe с 7-zip.org для распаковки…")
+    tmp = dest.with_suffix(".part")
+    with _get(SEVENZR_URL, timeout=60) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    if tmp.read_bytes()[:2] != b"MZ":
+        tmp.unlink()
+        raise RuntimeError("Скачанный 7zr.exe повреждён")
+    tmp.replace(dest)
+    return dest
+
+
+def _reset(out_dir: Path) -> None:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+
+
+def _check_inside(out_dir: Path) -> None:
+    base = out_dir.resolve()
+    for p in out_dir.rglob("*"):
+        r = p.resolve()
+        if r != base and not str(r).startswith(str(base) + os.sep):
+            raise RuntimeError(f"Подозрительный путь в архиве: {p}")
+
+
+def extract_7z(archive: Path, out_dir: Path, log=None) -> None:
+    errors = []
+    try:
+        import py7zr
+
+        with py7zr.SevenZipFile(archive) as z:
+            for n in z.getnames():
+                _safe_target(out_dir, n)
+            z.extractall(out_dir)
+        return
+    except Exception as e:  # BCJ2 and friends are not supported by py7zr
+        if isinstance(e, RuntimeError) and "Подозрительный" in str(e):
+            raise
+        errors.append(f"py7zr: {e}")
+
+    tools = seven_zip_tools()
+    if sys.platform == "win32" and not any("7zr" in t[0] or "7-Zip" in t[0] for t in tools):
+        try:
+            tools.insert(0, ("7zr.exe", [str(download_7zr(log)), "7z"]))
+        except Exception as e:
+            errors.append(f"скачивание 7zr.exe: {e}")
+    for label, tool in tools:
+        _reset(out_dir)
+        try:
+            if log:
+                log(f"Распаковываю через {label}…")
+            _extract_with(tool, archive, out_dir)
+            _check_inside(out_dir)
+            return
+        except RuntimeError as e:
+            if "Подозрительный" in str(e):
+                raise
+            errors.append(f"{label}: {e}")
+        except OSError as e:
+            errors.append(f"{label}: {e}")
+    raise RuntimeError("Не удалось распаковать архив. Установи 7-Zip (7-zip.org) и попробуй снова.\n"
+                       + "\n".join(errors))
+
+
+def extract(archive: Path, out_dir: Path, log=None) -> Path:
     """Unpack ``archive`` into a fresh ``out_dir`` and return the payload root
     (the folder that holds OptiScaler.dll)."""
     if out_dir.exists():
@@ -105,12 +220,7 @@ def extract(archive: Path, out_dir: Path) -> Path:
                 _safe_target(out_dir, n)
             z.extractall(out_dir)
     elif name.endswith(".7z"):
-        import py7zr
-
-        with py7zr.SevenZipFile(archive) as z:
-            for n in z.getnames():
-                _safe_target(out_dir, n)
-            z.extractall(out_dir)
+        extract_7z(archive, out_dir, log)
     else:
         raise RuntimeError(f"Неизвестный формат архива: {archive.name}")
     return find_payload_root(out_dir)

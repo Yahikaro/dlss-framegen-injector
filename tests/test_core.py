@@ -188,3 +188,57 @@ def test_extract_7z(tmp_path):
         z.writeall(src, arcname="pkg")
     root = release.extract(arc, tmp_path / "out")
     assert (root / "OptiScaler.dll").read_bytes() == b"opti"
+
+
+def _bcj2_archive(tmp_path: Path) -> Path:
+    import shutil
+    import subprocess
+
+    exe = shutil.which("7z") or shutil.which("7zz")
+    if not exe:
+        pytest.skip("7-Zip CLI not available")
+    src = tmp_path / "pkg"
+    touch(src / "OptiScaler.dll", b"MZ" + b"\xe8\x00\x00\x00\x00" * 4000)
+    touch(src / "D3D12_Optiscaler" / "D3D12Core.dll", b"core")
+    arc = tmp_path / "Optiscaler_bcj2.7z"
+    subprocess.run([exe, "a", "-bd", "-mf=BCJ2", str(arc), "."], cwd=src, check=True, capture_output=True)
+    return arc
+
+
+def test_extract_7z_bcj2_falls_back_to_external_tool(tmp_path):
+    arc = _bcj2_archive(tmp_path)
+    py7zr = pytest.importorskip("py7zr")
+    with pytest.raises(Exception):
+        with py7zr.SevenZipFile(arc) as z:
+            z.extractall(tmp_path / "direct")
+    logs = []
+    root = release.extract(arc, tmp_path / "out", log=logs.append)
+    assert (root / "OptiScaler.dll").read_bytes().startswith(b"MZ")
+    assert (root / "D3D12_Optiscaler" / "D3D12Core.dll").exists()
+    assert any("Распаковываю через" in m for m in logs)
+
+
+def test_extract_7z_reports_all_failures(tmp_path, monkeypatch):
+    arc = _bcj2_archive(tmp_path)
+    monkeypatch.setattr(release, "seven_zip_tools", lambda: [])
+    monkeypatch.setattr(release.sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="Установи 7-Zip"):
+        release.extract(arc, tmp_path / "out")
+
+
+def test_real_optiscaler_archive(tmp_path):
+    """Set OPTISCALER_ARCHIVE to a downloaded release .7z to run this."""
+    import os
+
+    p = os.environ.get("OPTISCALER_ARCHIVE")
+    if not p:
+        pytest.skip("OPTISCALER_ARCHIVE not set")
+    root = release.extract(Path(p), tmp_path / "out")
+    for f in ("OptiScaler.dll", "OptiScaler.ini", "fakenvapi.dll", "dlssg_to_fsr3_amd_is_better.dll"):
+        assert (root / f).exists(), f
+    game = tmp_path / "game"
+    touch(game / "game.exe")
+    installer.install(root, game, "dxgi.dll", "dlssg", "real", log=lambda *_: None)
+    assert ini.get_value((game / "OptiScaler.ini").read_text(encoding="utf-8"), "FrameGen", "FGInput") == "dlssg"
+    installer.uninstall(game, log=lambda *_: None)
+    assert sorted(x.name for x in game.iterdir()) == ["game.exe"]

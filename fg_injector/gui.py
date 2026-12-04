@@ -345,7 +345,7 @@ class App(tk.Tk):
                 self.log(f"Релиз {rel.tag}: {rel.asset_name}")
                 arc = release.download(rel, lambda d, t: self.q.put(("progress", (d, t))))
                 self.log("Распаковываю…")
-                payload = release.extract(arc, release.cache_dir() / rel.tag / "unpacked")
+                payload = release.extract(arc, release.cache_dir() / rel.tag / "unpacked", log=self.log)
                 installer.install(payload, target, proxy, mode, rel.tag, log=self.log)
                 self.log("Готово! Запускай игру, включи DLSS / Frame Generation в настройках.")
                 self.q.put(("done", None))
